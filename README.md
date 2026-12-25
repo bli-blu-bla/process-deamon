@@ -204,7 +204,7 @@ One block per process, as many as needed.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `key` | string | *required* | Unique name, used by the CLI, the API and as log prefix |
-| `cmd` | string | *required* | Run as `sh -c "<cmd>"` in its own process group. Signals go to the whole group. With `exec` (`cmd = "exec my-server --flag"`) the program replaces the shell; PID and metrics then refer to the program itself. |
+| `cmd` | string | *required* | Run as `sh -c "<cmd>"` in its own process group. Signals go to the whole group. With `exec` (`cmd = "exec my-server --flag"`) the program replaces the shell; the PID then refers to the program itself. |
 | `workdir` | string | procd's cwd | Working directory |
 | `envfile` | string | – | `.env` file just for this process (same format as `core.envfile`). Overrides the global variables. |
 | `env` | table or string array | – | Variables just for this process. Override everything else (see [Environment](#environment)). |
@@ -498,7 +498,7 @@ line was queued, not that the program has processed it.
 | `key`, `cmd` | from the config |
 | `state` | see [States](#states) |
 | `pid`, `started_at`, `uptime_seconds` | only while the process is running |
-| `rss_bytes`, `cpu_percent` | sampled from `/proc`, only while the process is running; `cpu_percent` is not normalized per core (as in `top`) |
+| `rss_bytes`, `cpu_percent` | sampled from `/proc`, only while the process is running. Sum over the whole process group, i.e. including child processes; memory they share is counted once per process. `cpu_percent` is not normalized per core (as in `top`) |
 | `readonly`, `autostart`, `stdout`, `logfile` | from the config |
 | `exit_code`, `exit_signal` | set once the process has exited at least once |
 | `schedule`, `schedule_action` | from the config, only for processes with a schedule |

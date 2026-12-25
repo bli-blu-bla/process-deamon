@@ -207,7 +207,7 @@ Ein Block pro Prozess, beliebig viele.
 | Feld | Typ | Default | Beschreibung |
 |---|---|---|---|
 | `key` | string | *erforderlich* | Eindeutiger Name, für CLI, API und Log-Prefix |
-| `cmd` | string | *erforderlich* | Wird als `sh -c "<cmd>"` in einer eigenen Prozessgruppe ausgeführt. Signale gehen an die ganze Gruppe. Mit `exec` (`cmd = "exec my-server --flag"`) ersetzt das Programm die Shell; dann beziehen sich PID und Metriken auf das Programm selbst. |
+| `cmd` | string | *erforderlich* | Wird als `sh -c "<cmd>"` in einer eigenen Prozessgruppe ausgeführt. Signale gehen an die ganze Gruppe. Mit `exec` (`cmd = "exec my-server --flag"`) ersetzt das Programm die Shell; dann bezieht sich die PID auf das Programm selbst. |
 | `workdir` | string | cwd von procd | Arbeitsverzeichnis |
 | `envfile` | string | – | `.env`-Datei nur für diesen Prozess (Format wie `core.envfile`). Überschreibt die globalen Variablen. |
 | `env` | Tabelle oder string-Array | – | Variablen nur für diesen Prozess. Überschreiben alles andere (siehe [Umgebung](#umgebung)). |
@@ -507,7 +507,7 @@ dass die Zeile eingereiht ist, nicht dass das Programm sie verarbeitet hat.
 | `key`, `cmd` | aus der Config |
 | `state` | siehe [Zustände](#zustände) |
 | `pid`, `started_at`, `uptime_seconds` | nur während der Prozess läuft |
-| `rss_bytes`, `cpu_percent` | aus `/proc` gesampelt, nur während der Prozess läuft; `cpu_percent` ist nicht pro Kern normalisiert (wie bei `top`) |
+| `rss_bytes`, `cpu_percent` | aus `/proc` gesampelt, nur während der Prozess läuft. Summe über die ganze Prozessgruppe, also inklusive Kindprozesse; gemeinsam genutzter Speicher zählt pro Prozess einmal. `cpu_percent` ist nicht pro Kern normalisiert (wie bei `top`) |
 | `readonly`, `autostart`, `stdout`, `logfile` | aus der Config |
 | `exit_code`, `exit_signal` | gesetzt, sobald der Prozess mindestens einmal beendet wurde |
 | `schedule`, `schedule_action` | aus der Config, nur bei Prozessen mit Zeitplan |

@@ -899,6 +899,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn metrics_cover_the_children_of_a_wrapper() {
+        // The shell itself only waits, all the CPU time is used by its child.
+        let (m, _dir) = manager(
+            "[core]\nmetrics_interval = \"200ms\"\n[[process]]\nkey = \"b\"\ncmd = \"sh -c 'while :; do :; done'; exit 0\"\nstdout = false\n",
+        );
+        m.start("b").unwrap();
+        let mut cpu = 0.0;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cpu = m.get("b").unwrap().cpu_percent;
+            if cpu > 5.0 {
+                break;
+            }
+        }
+        m.stop("b").await.unwrap();
+        assert!(cpu > 5.0, "child not counted: {cpu}%");
+    }
+
+    #[tokio::test]
     async fn exit_is_noticed_while_orphan_holds_output_pipe() {
         // The shell forks `sleep` (no exec, because of the trailing echo);
         // killing only the shell leaves sleep holding stdout open.
