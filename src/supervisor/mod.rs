@@ -1,6 +1,7 @@
 //! Process supervision: starting/stopping children, tracking their state,
 //! auto-restart on crash, crash log, failed hook and scheduled starts/restarts.
 
+mod console;
 mod hook;
 mod metrics;
 mod state;
@@ -18,7 +19,7 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -27,6 +28,8 @@ use crate::config::{Config, ProcessConfig};
 use crate::duration;
 use crate::logging::LogWriter;
 use crate::schedule::{Action as ScheduleAction, Schedule};
+use console::{ConsoleBuffer, Stream};
+pub use console::ConsoleChunk;
 use hook::{CrashEvent, RestartOutcome};
 use metrics::MetricsSampler;
 pub use state::{ProcessInfo, State};
@@ -48,6 +51,12 @@ pub enum Error {
     AlreadyStopped(Box<ProcessInfo>),
     #[error("start: {0}")]
     Spawn(io::Error),
+    #[error("process has no console (console = true in process.toml)")]
+    NoConsole,
+    #[error("process is {0}, input needs a running process")]
+    NotRunning(State),
+    #[error("process does not accept input ({0})")]
+    InputRejected(&'static str),
     /// A scheduled auto-restart lost a race against a manual start/stop or
     /// shutdown. Internal only, never surfaced to API clients.
     #[error("auto-restart superseded")]
@@ -75,6 +84,8 @@ pub struct Manager {
 struct Process {
     cfg: ProcessConfig,
     log_writer: Option<Arc<LogWriter>>,
+    /// Some with console = true.
+    console: Option<Arc<ConsoleBuffer>>,
     inner: Mutex<Inner>,
 }
 
@@ -87,6 +98,8 @@ struct Inner {
     stop_requested: bool,
     /// Flips to true once the current run has been reaped.
     done: Option<watch::Receiver<bool>>,
+    /// Line queue to the current run's stdin; only with console = true.
+    input: Option<mpsc::Sender<String>>,
     metrics: Option<MetricsSampler>,
 
     // Details of the most recent run, kept after pid is cleared on exit -
@@ -132,6 +145,7 @@ impl Process {
             autostart: self.cfg.autostart,
             stdout: self.cfg.stdout,
             logfile: self.cfg.logfile.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            console: self.cfg.console,
             rss_bytes: 0,
             cpu_percent: 0.0,
             exit_code: None,
@@ -191,7 +205,8 @@ impl Manager {
                 )),
                 None => None,
             };
-            processes.push(Arc::new(Process { cfg: pc.clone(), log_writer, inner: Mutex::default() }));
+            let console = pc.console.then(|| Arc::new(ConsoleBuffer::new(pc.console_lines)));
+            processes.push(Arc::new(Process { cfg: pc.clone(), log_writer, console, inner: Mutex::default() }));
         }
 
         Ok(Arc::new(Self {
@@ -303,6 +318,39 @@ impl Manager {
         self.find(key).map(|p| p.info())
     }
 
+    /// Recent output; with `since`, waits up to `wait` for something newer.
+    pub async fn console(&self, key: &str, since: Option<u64>, limit: usize, wait: Duration) -> Result<ConsoleChunk, Error> {
+        let p = self.find(key).ok_or(Error::NotFound)?;
+        let buffer = p.console.as_ref().ok_or(Error::NoConsole)?;
+        Ok(buffer.read_wait(since, limit, wait).await)
+    }
+
+    /// Queues one line for the process's stdin.
+    pub fn input(&self, key: &str, line: &str) -> Result<(), Error> {
+        let p = self.find(key).ok_or(Error::NotFound)?;
+        if p.console.is_none() {
+            return Err(Error::NoConsole);
+        }
+        let g = p.lock();
+        if g.state != State::Running {
+            return Err(Error::NotRunning(g.state));
+        }
+        Self::send_input(p, &g, line)
+    }
+
+    fn send_input(p: &Process, g: &Inner, line: &str) -> Result<(), Error> {
+        let (Some(input), Some(buffer)) = (&g.input, &p.console) else { return Err(Error::NoConsole) };
+        // Reserved first, so the echo precedes the answer in the buffer but
+        // only shows lines that are really sent.
+        let slot = input.try_reserve().map_err(|e| match e {
+            mpsc::error::TrySendError::Full(()) => Error::InputRejected("queue full, stdin is not being read"),
+            mpsc::error::TrySendError::Closed(()) => Error::InputRejected("stdin is closed"),
+        })?;
+        buffer.push(Stream::Stdin, line);
+        slot.send(line.to_owned());
+        Ok(())
+    }
+
     /// Manual (re)start: a fresh slate, so the crash-burst history is
     /// cleared and a process in `failed` gets a clean chance again.
     pub fn start(self: &Arc<Self>, key: &str) -> Result<ProcessInfo, Error> {
@@ -345,7 +393,7 @@ impl Manager {
             .arg(&p.cfg.cmd)
             .envs(self.core_env.iter().map(|(k, v)| (k, v)))
             .envs(p.cfg.env.iter().map(|(k, v)| (k, v)))
-            .stdin(Stdio::null())
+            .stdin(if p.cfg.console { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             // Own process group, so stop can signal children of the shell too.
@@ -364,12 +412,14 @@ impl Manager {
         g.stop_requested = false;
         g.exit = None;
         g.done = Some(done_rx);
+        g.input = child.stdin.take().map(console::spawn_input);
         g.metrics = Some(MetricsSampler::spawn(pid, self.metrics_interval));
 
         let key = &p.cfg.key;
+        let sink = |stream| p.console.clone().map(|buffer| (buffer, stream));
         let pumps = [
-            child.stdout.take().map(|out| tokio::spawn(pump_output(out, key.clone(), "", Arc::clone(&self.console), p.log_writer.clone(), p.cfg.stdout))),
-            child.stderr.take().map(|err| tokio::spawn(pump_output(err, key.clone(), "", Arc::clone(&self.console), p.log_writer.clone(), p.cfg.stdout))),
+            child.stdout.take().map(|out| tokio::spawn(pump_output(out, key.clone(), "", Arc::clone(&self.console), p.log_writer.clone(), p.cfg.stdout, sink(Stream::Stdout)))),
+            child.stderr.take().map(|err| tokio::spawn(pump_output(err, key.clone(), "", Arc::clone(&self.console), p.log_writer.clone(), p.cfg.stdout, sink(Stream::Stderr)))),
         ];
 
         let mgr = Arc::clone(self);
@@ -406,6 +456,7 @@ impl Manager {
         let crash = {
             let mut g = p.lock();
             g.metrics = None;
+            g.input = None;
             g.state = if g.stop_requested {
                 State::Stopped
             } else if exit.code == 0 && exit.signal.is_empty() {
@@ -493,13 +544,14 @@ impl Manager {
         RestartOutcome { scheduled: true, gave_up: false, delay, attempt }
     }
 
+    /// stop_command (if configured) and up to stop_timeout for it, then
     /// SIGTERM to the process group, SIGKILL after shutdown_timeout. Also
     /// cancels a pending auto-restart ("stop" means "don't come back on its
     /// own"), so stopping a crash-looping process between restarts succeeds.
     pub async fn stop(self: &Arc<Self>, key: &str) -> Result<ProcessInfo, Error> {
         let p = self.find(key).ok_or(Error::NotFound)?;
 
-        let (pid, mut done) = {
+        let (pid, mut done, asked) = {
             let mut g = p.lock();
             let cancelled_restart = Process::cancel_pending_restart(&mut g);
             if !matches!(g.state, State::Running | State::Starting) {
@@ -508,8 +560,23 @@ impl Manager {
             }
             g.stop_requested = true;
             g.state = State::Stopping;
-            (g.pid, g.done.clone().expect("running process has a done channel"))
+            let asked = p.cfg.stop_command.as_deref().map(|line| Self::send_input(p, &g, line));
+            (g.pid, g.done.clone().expect("running process has a done channel"), asked)
         };
+
+        match asked {
+            None => {}
+            Some(Err(e)) => self.console.line("core", &format!("stop_command {key}: {e}, sending SIGTERM")),
+            Some(Ok(())) => {
+                if tokio::time::timeout(p.cfg.stop_timeout, done.wait_for(|d| *d)).await.is_ok() {
+                    return Ok(p.info());
+                }
+                self.console.line(
+                    "core",
+                    &format!("{key} did not exit within {} of stop_command, sending SIGTERM", duration::format(p.cfg.stop_timeout)),
+                );
+            }
+        }
 
         if let Err(e) = kill_group(pid, Signal::SIGTERM) {
             self.console.line("core", &format!("sigterm {key} (pid {pid}): {e}"));
@@ -567,7 +634,8 @@ impl Manager {
 
 /// Always drains the pipe (otherwise the child blocks once the pipe buffer is
 /// full) and forwards lines to whichever outputs are enabled. The console
-/// gets a timestamp+key prefix; the per-process logfile gets the raw line.
+/// gets a timestamp+key prefix; the per-process logfile and the console
+/// buffer get the raw line.
 async fn pump_output<R: AsyncRead + Unpin>(
     pipe: R,
     key: String,
@@ -575,6 +643,7 @@ async fn pump_output<R: AsyncRead + Unpin>(
     console: Arc<LogWriter>,
     file: Option<Arc<LogWriter>>,
     console_enabled: bool,
+    buffer: Option<(Arc<ConsoleBuffer>, Stream)>,
 ) {
     let mut reader = BufReader::new(pipe);
     let mut buf = Vec::new();
@@ -591,6 +660,9 @@ async fn pump_output<R: AsyncRead + Unpin>(
                 }
                 if let Some(file) = &file {
                     file.raw(&line);
+                }
+                if let Some((buffer, stream)) = &buffer {
+                    buffer.push(*stream, &line);
                 }
             }
             Err(e) => {
@@ -752,6 +824,78 @@ mod tests {
         assert_eq!(info.schedule_action, "restart");
         m.stop_all().await;
         assert_eq!(m.get("r").unwrap().state, State::Stopped);
+    }
+
+    async fn console_texts(m: &Manager, key: &str) -> Vec<String> {
+        let chunk = m.console(key, None, 100, Duration::ZERO).await.unwrap();
+        chunk.lines.into_iter().map(|l| l.text).collect()
+    }
+
+    /// Polls until `text` shows up in the console.
+    async fn wait_for_line(m: &Manager, key: &str, text: &str) {
+        for _ in 0..100 {
+            if console_texts(m, key).await.iter().any(|t| t == text) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{text:?} never appeared: {:?}", console_texts(m, key).await);
+    }
+
+    #[tokio::test]
+    async fn console_echoes_input_and_keeps_output_after_exit() {
+        let (m, _dir) = manager(
+            "[[process]]\nkey = \"c\"\ncmd = \"while read l; do echo got $l; done; echo eof >&2\"\nstdout = false\nconsole = true\n",
+        );
+        assert!(matches!(m.input("c", "x"), Err(Error::NotRunning(State::Stopped))));
+        assert!(m.start("c").unwrap().console);
+        m.input("c", "hi").unwrap();
+        wait_for_line(&m, "c", "got hi").await;
+        assert_eq!(console_texts(&m, "c").await, ["hi", "got hi"]);
+
+        m.stop("c").await.unwrap();
+        assert!(matches!(m.input("c", "x"), Err(Error::NotRunning(State::Stopped))));
+        assert_eq!(console_texts(&m, "c").await, ["hi", "got hi"]);
+    }
+
+    #[tokio::test]
+    async fn without_console_stdin_is_empty_and_api_refuses() {
+        let (m, _dir) = manager("[[process]]\nkey = \"n\"\ncmd = \"cat; sleep 30\"\nstdout = false\n");
+        m.start("n").unwrap();
+        assert!(matches!(m.input("n", "x"), Err(Error::NoConsole)));
+        assert!(matches!(m.console("n", None, 1, Duration::ZERO).await, Err(Error::NoConsole)));
+        m.stop("n").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_command_lets_a_child_of_a_wrapper_finish() {
+        // Like a launcher script: SIGTERM would end the outer shell at once,
+        // while the inner process is still saving.
+        let (m, dir) = manager(
+            r#"
+            [[process]]
+            key = "w"
+            cmd = "sh -c 'read l; sleep 0.5; echo saved $l > out'; exit $?"
+            workdir = "."
+            console = true
+            stop_command = "stop"
+            "#,
+        );
+        m.start("w").unwrap();
+        let info = m.stop("w").await.unwrap();
+        assert_eq!((info.state, info.exit_code), (State::Stopped, Some(0)));
+        assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "saved stop\n");
+    }
+
+    #[tokio::test]
+    async fn ignored_stop_command_escalates_to_sigterm() {
+        let (m, _dir) = manager(
+            "[[process]]\nkey = \"i\"\ncmd = \"exec sleep 30\"\nconsole = true\nstop_command = \"stop\"\nstop_timeout = \"200ms\"\n",
+        );
+        m.start("i").unwrap();
+        let info = m.stop("i").await.unwrap();
+        assert_eq!(info.state, State::Stopped);
+        assert_eq!(info.exit_signal, "terminated");
     }
 
     #[tokio::test]

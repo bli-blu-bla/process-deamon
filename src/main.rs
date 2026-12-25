@@ -29,6 +29,8 @@ fn main() -> ExitCode {
         Some(Command::Status { key, conn, json }) => client::status(&conn, &key, json),
         Some(Command::Start(target)) => client::control(Action::Start, &target),
         Some(Command::Stop(target)) => client::control(Action::Stop, &target),
+        Some(Command::Console { key, lines, follow, conn }) => client::console(&conn, &key, lines, follow),
+        Some(Command::Send { conn, key, line }) => client::send(&conn, &key, &line.join(" ")),
         Some(Command::Check { config }) => client::check(&config),
     };
     result.unwrap_or_else(|e| {

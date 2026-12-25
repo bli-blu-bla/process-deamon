@@ -46,8 +46,33 @@ pub enum Command {
     /// Start processes
     Start(TargetArgs),
 
-    /// Stop processes (SIGTERM, SIGKILL after shutdown_timeout)
+    /// Stop processes (stop_command, SIGTERM, SIGKILL after shutdown_timeout)
     Stop(TargetArgs),
+
+    /// Show the recent output of a process with console = true
+    Console {
+        /// Process key from process.toml
+        key: String,
+        /// Number of lines
+        #[arg(short = 'n', long, default_value_t = 200, value_parser = clap::value_parser!(u64).range(1..=1000))]
+        lines: u64,
+        /// Keep printing new output
+        #[arg(short, long)]
+        follow: bool,
+        #[command(flatten)]
+        conn: ConnArgs,
+    },
+
+    /// Send one line to the stdin of a process with console = true
+    Send {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// Process key from process.toml
+        key: String,
+        /// The line; several arguments are joined with spaces
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        line: Vec<String>,
+    },
 
     /// Validate a config file and exit
     Check {
@@ -63,7 +88,7 @@ pub struct RunArgs {
     #[arg(short, long, env = "PROCD_CONFIG", default_value = "process.toml")]
     pub config: PathBuf,
 
-    /// Read-only API: reject process.start/process.stop over the socket
+    /// Read-only API: reject process.start/stop/input over the socket
     #[arg(short, long)]
     pub readonly: bool,
 }
@@ -115,6 +140,10 @@ mod tests {
         let Some(Command::Stop(t)) = cli.command else { panic!() };
         assert!(t.all && t.keys.is_empty());
         assert_eq!(t.conn.socket, Some(PathBuf::from("/tmp/s.sock")));
+
+        let cli = Cli::try_parse_from(["procd", "send", "-s", "/s", "hytale", "update", "apply", "--confirm"]).unwrap();
+        let Some(Command::Send { key, line, .. }) = cli.command else { panic!() };
+        assert_eq!((key.as_str(), line.join(" ").as_str()), ("hytale", "update apply --confirm"));
 
         assert!(Cli::try_parse_from(["procd", "start"]).is_err(), "needs keys or --all");
         assert!(Cli::try_parse_from(["procd", "start", "a", "-a"]).is_err(), "keys conflict with --all");

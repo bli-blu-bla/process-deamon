@@ -21,6 +21,9 @@ pub const DEFAULT_RESTART_DELAY: Duration = Duration::from_secs(1);
 pub const DEFAULT_RESTART_WINDOW: Duration = Duration::from_secs(60);
 pub const DEFAULT_RESTART_MAX_RETRIES: u32 = 5;
 pub const DEFAULT_FAILED_HOOK_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_CONSOLE_LINES: usize = 1000;
+pub const MAX_CONSOLE_LINES: usize = 100_000;
+pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -75,6 +78,15 @@ pub struct ProcessConfig {
     /// Cron-style trigger; independent of autostart and the restart policy.
     pub schedule: Option<Schedule>,
     pub schedule_action: ScheduleAction,
+
+    /// Opt-in: keep recent output in memory (process.console) and stdin open
+    /// (process.input). Off, stdin is /dev/null.
+    pub console: bool,
+    pub console_lines: usize,
+    /// Line written to stdin by a stop before any signal is sent.
+    pub stop_command: Option<String>,
+    /// How long stop_command may take before SIGTERM follows.
+    pub stop_timeout: Duration,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +140,12 @@ struct RawProcess {
     failed_hook: Option<String>,
     schedule: Option<String>,
     schedule_action: Option<String>,
+    #[serde(default)]
+    console: bool,
+    console_lines: Option<usize>,
+    stop_command: Option<String>,
+    #[serde(default, deserialize_with = "de_duration")]
+    stop_timeout: Option<Duration>,
 }
 
 fn de_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
@@ -205,6 +223,22 @@ pub fn load(path: &Path) -> Result<Config> {
             Some(a) => ScheduleAction::parse(a).map_err(|e| anyhow!("{}: process {:?}: {e}", path.display(), p.key))?,
         };
 
+        let stop_command = p.stop_command.filter(|s| !s.trim().is_empty());
+        let console_error = if !p.console && (p.console_lines.is_some() || stop_command.is_some()) {
+            Some("console_lines and stop_command require console = true".to_owned())
+        } else if p.console_lines.is_some_and(|n| n == 0 || n > MAX_CONSOLE_LINES) {
+            Some(format!("console_lines must be between 1 and {MAX_CONSOLE_LINES}"))
+        } else if stop_command.as_ref().is_some_and(|s| s.contains(['\n', '\r'])) {
+            Some("stop_command must be a single line".to_owned())
+        } else if p.stop_timeout.is_some() && stop_command.is_none() {
+            Some("stop_timeout requires stop_command".to_owned())
+        } else {
+            None
+        };
+        if let Some(e) = console_error {
+            bail!("{}: process {:?}: {e}", path.display(), p.key);
+        }
+
         processes.push(ProcessConfig {
             key: p.key,
             cmd: p.cmd,
@@ -221,6 +255,10 @@ pub fn load(path: &Path) -> Result<Config> {
             failed_hook: p.failed_hook,
             schedule,
             schedule_action,
+            console: p.console,
+            console_lines: p.console_lines.unwrap_or(DEFAULT_CONSOLE_LINES),
+            stop_command,
+            stop_timeout: or_default(p.stop_timeout, DEFAULT_STOP_TIMEOUT),
         });
     }
 
@@ -434,6 +472,28 @@ mod tests {
         assert!(load(&write(dir.path(), "e.toml", bad_expr)).is_err());
         let action_only = "[[process]]\nkey=\"a\"\ncmd=\"x\"\nschedule_action=\"start\"\n";
         assert!(load(&write(dir.path(), "a.toml", action_only)).is_err());
+    }
+
+    #[test]
+    fn parses_console_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let load_with = |extra: &str| load(&write(dir.path(), "p.toml", &format!("[[process]]\nkey=\"a\"\ncmd=\"x\"\n{extra}")));
+
+        let p = &load_with("").unwrap().processes[0];
+        assert!(!p.console && p.stop_command.is_none());
+        let p = &load_with("console=true\nconsole_lines=50\nstop_command=\"stop\"\nstop_timeout=\"1m\"\n").unwrap().processes[0];
+        assert!(p.console);
+        assert_eq!((p.console_lines, p.stop_command.as_deref(), p.stop_timeout), (50, Some("stop"), Duration::from_secs(60)));
+
+        for bad in [
+            "stop_command=\"stop\"\n",
+            "console_lines=5\n",
+            "console=true\nconsole_lines=0\n",
+            "console=true\nstop_command=\"a\\nb\"\n",
+            "console=true\nstop_timeout=\"5s\"\n",
+        ] {
+            assert!(load_with(bad).is_err(), "{bad:?} should be rejected");
+        }
     }
 
     #[test]

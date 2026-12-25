@@ -117,7 +117,8 @@ worker    crashed  -    -       -        -     code 1
   to the whole container. In the worst case procd needs `shutdown_timeout`
   (default 10s) plus the remaining runtime of hooks that are still running
   (`failed_hook_timeout`). So set `stop_grace_period` or `docker stop -t`
-  higher than `shutdown_timeout`, or lower `shutdown_timeout`.
+  higher than `shutdown_timeout`, or lower `shutdown_timeout`. Processes with
+  a `stop_command` add up to their `stop_timeout` on top.
 - **PID 1 / `--init`:** procd reaps its own children, but not unrelated
   orphaned processes that the kernel hands to PID 1 (e.g. grandchildren of a
   crashed process). With `--init` (compose: `init: true`) a minimal init
@@ -127,7 +128,7 @@ worker    crashed  -    -       -        -     code 1
   can use the API. `socket_perm` and the socket file's group must match the
   accessing user.
 - **Read-only mode:** with `procd --readonly` the API can only list
-  processes, not start or stop them. Useful when the socket is shared with
+  processes and read consoles, not start or stop them or send input. Useful when the socket is shared with
   other containers.
 
 ## CLI
@@ -149,6 +150,8 @@ procd stop worker other             # … or stop them
 procd start -a                      # start all that aren't running
 procd stop --all                    # stop all running ones (except readonly processes)
 procd check -c process.toml         # validate the config and exit, e.g. during the image build
+procd console worker -f             # follow the output (needs console = true)
+procd send worker reload            # one line to stdin (needs console = true)
 ```
 
 ### Supervisor options
@@ -156,7 +159,7 @@ procd check -c process.toml         # validate the config and exit, e.g. during 
 | Short | Long | Env | Default | Description |
 |---|---|---|---|---|
 | `-c` | `--config <PATH>` | `PROCD_CONFIG` | `process.toml` | Path to the config file |
-| `-r` | `--readonly` | | off | Rejects `process.start`/`process.stop` over the socket, regardless of the config. Listing is still allowed. |
+| `-r` | `--readonly` | | off | Rejects `process.start`/`process.stop`/`process.input` over the socket, regardless of the config. Listing is still allowed. |
 | `-h` | `--help` | | | Help (`--help` for details) |
 | `-V` | `--version` | | | Version |
 
@@ -216,6 +219,10 @@ One block per process, as many as needed.
 | `failed_hook` | string | inherits `core.failed_hook` | Own hook for this process; `""` disables it |
 | `schedule` | string | – | Schedule as a cron expression (see [Schedules](#schedules)) |
 | `schedule_action` | string | `"start"` | What happens when the schedule fires: `"start"` or `"restart"`. Only allowed together with `schedule`. |
+| `console` | bool | `false` | Keep recent output in memory and stdin open (see [Console](#console)). Without it, stdin is `/dev/null`. |
+| `console_lines` | int | `1000` | Number of lines kept (1-100000). Only with `console`. |
+| `stop_command` | string | – | Line written to stdin on stop, before any signal. Only with `console`. |
+| `stop_timeout` | duration | `30s` | How long to wait after `stop_command` before SIGTERM follows. Only with `stop_command`. |
 
 ### Environment
 
@@ -273,6 +280,40 @@ startup.
 [2026-08-17 12:00:13][worker] waiting for jobs
 [2026-08-17 12:03:47][core] worker crashed, restarting in 2s (attempt 1/5 within 1m0s)
 ```
+
+## Console
+
+For programs that are operated through their terminal, e.g. game servers.
+Off by default, enabled per process:
+
+```toml
+[[process]]
+key = "game"
+cmd = "exec ./start.sh"
+console = true
+stop_command = "stop"
+stop_timeout = "60s"
+```
+
+```bash
+procd console game            # last 200 lines
+procd console game -n 50 -f   # last 50 lines and everything new
+procd send game say hello     # one line to stdin
+```
+
+- **Output:** the last `console_lines` lines of stdout and stderr stay in
+  memory, across restarts of the process, but not of procd. Lines are raw
+  (including ANSI colors) and cut at 8 KiB. Output only appears once its line
+  is complete, so prompts without a newline don't show up.
+- **Input:** stdin is a pipe, not a terminal. Sent lines are recorded in the
+  console as stream `stdin`. For `readonly` processes input is rejected,
+  because a command could stop them.
+- **`stop_command`:** on stop, procd writes the line to stdin and waits up to
+  `stop_timeout`; only then do SIGTERM and (after `shutdown_timeout`) SIGKILL
+  follow. This applies to every stop, including scheduled restarts and procd
+  shutting down. It matters for programs behind a start script: SIGTERM goes to
+  the whole process group, so the shell may exit at once and the process counts
+  as stopped while the actual program is still saving.
 
 ## Schedules
 
@@ -428,6 +469,27 @@ printf '{"id":1,"method":"process.list"}\n' | nc -U /run/procd.sock -w 1
 | `process.get` | `{"key": string}` | `{"process": ProcessInfo}` | no |
 | `process.start` | `{"key": string}` | `{"process": ProcessInfo}` | yes |
 | `process.stop` | `{"key": string}` | `{"process": ProcessInfo}` | yes (and per-process `readonly`) |
+| `process.console` | `{"key": string, "since"?: int, "limit"?: int, "wait_ms"?: int}` | `{"lines": [...], "next": int, "dropped": bool}` | no |
+| `process.input` | `{"key": string, "line": string}` | `{}` | yes (and per-process `readonly`) |
+
+### Reading the console
+
+Without `since`, `process.console` returns the newest `limit` lines (default
+200, at most 1000). For everything that follows, pass `next` from the previous
+response as `since`. With `wait_ms` (at most 30000) the request waits until
+there is something new (long polling).
+
+```json
+→ {"id": 1, "method": "process.console", "params": {"key": "game", "since": 1798193260510, "wait_ms": 20000}}
+← {"id": 1, "result": {"lines": [{"seq": 1798193260511, "time": "2026-12-25T10:07:40.123+01:00", "stream": "stdout", "text": "Server started"}], "next": 1798193260511, "dropped": false}}
+```
+
+`stream` is `stdout`, `stderr` or `stdin`. `dropped` means that lines after
+`since` are no longer available. Cursors are plain increasing numbers without
+further meaning and stay usable after a restart of procd.
+
+`process.input` takes a single line of at most 4096 bytes. Success means the
+line was queued, not that the program has processed it.
 
 ### `ProcessInfo`
 
@@ -441,6 +503,7 @@ printf '{"id":1,"method":"process.list"}\n' | nc -U /run/procd.sock -w 1
 | `exit_code`, `exit_signal` | set once the process has exited at least once |
 | `schedule`, `schedule_action` | from the config, only for processes with a schedule |
 | `next_run` | next scheduled slot (RFC 3339) |
+| `console` | `true` if the process has a console |
 
 Fields without a value are omitted.
 
@@ -457,6 +520,8 @@ Fields without a value are omitted.
 | `-32002` | procd runs with `--readonly`, modifying methods are forbidden |
 | `-32003` | process has `readonly = true` and can't be stopped |
 | `-32004` | already in the target state (start on a running, stop on a stopped process) |
+| `-32005` | process has no console (`console = true` is missing) |
+| `-32006` | input not possible: process isn't running or doesn't read its stdin |
 
 ## Build
 

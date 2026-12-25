@@ -161,8 +161,8 @@ async fn exec_hook(mut cmd: Command, console: Arc<LogWriter>, timeout: Duration,
     };
 
     let pumps = [
-        child.stdout.take().map(|out| tokio::spawn(pump_output(out, key.clone(), "[hook] ", Arc::clone(&console), None, true))),
-        child.stderr.take().map(|err| tokio::spawn(pump_output(err, key.clone(), "[hook] ", Arc::clone(&console), None, true))),
+        child.stdout.take().map(|out| tokio::spawn(pump_output(out, key.clone(), "[hook] ", Arc::clone(&console), None, true, None))),
+        child.stderr.take().map(|err| tokio::spawn(pump_output(err, key.clone(), "[hook] ", Arc::clone(&console), None, true, None))),
     ];
 
     let status: Option<std::io::Result<ExitStatus>> = match tokio::time::timeout(timeout, child.wait()).await {

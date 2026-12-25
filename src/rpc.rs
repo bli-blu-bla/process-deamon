@@ -31,6 +31,15 @@ pub const CODE_PROCESS_NOT_FOUND: i64 = -32001;
 pub const CODE_READONLY: i64 = -32002;
 pub const CODE_PROCESS_READONLY: i64 = -32003;
 pub const CODE_ALREADY_IN_TARGET_STATE: i64 = -32004;
+pub const CODE_NO_CONSOLE: i64 = -32005;
+pub const CODE_INPUT_REJECTED: i64 = -32006;
+
+/// process.console: lines per response, and the longest long poll.
+const CONSOLE_DEFAULT_LIMIT: u64 = 200;
+const CONSOLE_MAX_LIMIT: u64 = 1000;
+const CONSOLE_MAX_WAIT_MS: u64 = 30_000;
+/// process.input: more than a terminal line, well below a pipe buffer.
+const INPUT_MAX_BYTES: usize = 4096;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -179,8 +188,8 @@ impl Server {
     async fn call(&self, method: &str, params: Option<&Value>) -> Result<Value, RpcError> {
         let mutating = match method {
             "" => return Err(RpcError::new(CODE_INVALID_REQUEST, "method is required")),
-            "process.list" | "process.get" => false,
-            "process.start" | "process.stop" => true,
+            "process.list" | "process.get" | "process.console" => false,
+            "process.start" | "process.stop" | "process.input" => true,
             _ => return Err(RpcError::new(CODE_METHOD_NOT_FOUND, format!("unknown method {method:?}"))),
         };
         if mutating && self.readonly {
@@ -199,6 +208,36 @@ impl Server {
             .manager
             .get(key)
             .ok_or_else(|| RpcError::new(CODE_PROCESS_NOT_FOUND, format!("unknown process key {key:?}")))?;
+
+        if method == "process.console" {
+            let number = |name: &str| match params.and_then(|p| p.get(name)) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_u64()
+                    .map(Some)
+                    .ok_or_else(|| RpcError::new(CODE_INVALID_PARAMS, format!("params.{name} must be a non-negative integer"))),
+            };
+            let since = number("since")?;
+            let limit = number("limit")?.unwrap_or(CONSOLE_DEFAULT_LIMIT).clamp(1, CONSOLE_MAX_LIMIT);
+            let wait = Duration::from_millis(number("wait_ms")?.unwrap_or(0).min(CONSOLE_MAX_WAIT_MS));
+            let chunk = self.manager.console(key, since, limit as usize, wait).await.map_err(|e| console_error(key, e))?;
+            return Ok(serde_json::to_value(chunk).expect("console chunk serializes"));
+        }
+        if method == "process.input" {
+            // A console command can stop the process, which readonly forbids.
+            if info.readonly {
+                return Err(RpcError::new(CODE_PROCESS_READONLY, format!("process {key:?} is protected and takes no input via the API")));
+            }
+            let line = params
+                .and_then(|p| p.get("line"))
+                .and_then(Value::as_str)
+                .filter(|l| !l.is_empty() && l.len() <= INPUT_MAX_BYTES && !l.contains(['\n', '\r', '\0']))
+                .ok_or_else(|| {
+                    RpcError::new(CODE_INVALID_PARAMS, format!("params.line must be a single non-empty line of at most {INPUT_MAX_BYTES} bytes"))
+                })?;
+            self.manager.input(key, line).map_err(|e| console_error(key, e))?;
+            return Ok(json!({}));
+        }
 
         let result = match method {
             "process.get" => Ok(info),
@@ -223,6 +262,15 @@ impl Server {
             Err(e) => Err(RpcError::new(CODE_INTERNAL_ERROR, e.to_string())),
         }
     }
+}
+
+fn console_error(key: &str, e: Error) -> RpcError {
+    let code = match e {
+        Error::NoConsole => CODE_NO_CONSOLE,
+        Error::NotRunning(_) | Error::InputRejected(_) => CODE_INPUT_REJECTED,
+        _ => CODE_INTERNAL_ERROR,
+    };
+    RpcError::new(code, format!("{key}: {e}"))
 }
 
 #[cfg(test)]
@@ -288,6 +336,43 @@ mod tests {
         let resp = call(&s, r#"{"id":9,"method":"process.stop","params":{"key":"w"}}"#).await;
         assert_eq!(resp["result"]["process"]["state"], "stopped");
         assert_eq!(resp["result"]["process"]["exit_signal"], "terminated");
+    }
+
+    #[tokio::test]
+    async fn console_and_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("process.toml");
+        std::fs::write(
+            &path,
+            "[[process]]\nkey = \"c\"\ncmd = \"exec cat\"\nstdout = false\nconsole = true\n\
+             [[process]]\nkey = \"ro\"\ncmd = \"exec cat\"\nreadonly = true\nconsole = true\n\
+             [[process]]\nkey = \"plain\"\ncmd = \"sleep 30\"\n",
+        )
+        .unwrap();
+        let console = Arc::new(LogWriter::stdout());
+        let manager = Manager::new(&config::load(&path).unwrap(), Arc::clone(&console)).unwrap();
+        let mut s = Server { manager, readonly: false, console };
+
+        let code = |v: Value| v["error"]["code"].as_i64();
+        assert_eq!(code(call(&s, r#"{"id":1,"method":"process.console","params":{"key":"plain"}}"#).await), Some(CODE_NO_CONSOLE));
+        assert_eq!(code(call(&s, r#"{"id":1,"method":"process.input","params":{"key":"c","line":"x"}}"#).await), Some(CODE_INPUT_REJECTED));
+        assert_eq!(code(call(&s, r#"{"id":1,"method":"process.input","params":{"key":"ro","line":"x"}}"#).await), Some(CODE_PROCESS_READONLY));
+        assert_eq!(code(call(&s, r#"{"id":1,"method":"process.input","params":{"key":"c","line":"a\nb"}}"#).await), Some(CODE_INVALID_PARAMS));
+        assert_eq!(code(call(&s, r#"{"id":1,"method":"process.console","params":{"key":"c","since":-1}}"#).await), Some(CODE_INVALID_PARAMS));
+
+        call(&s, r#"{"id":1,"method":"process.start","params":{"key":"c"}}"#).await;
+        let next = call(&s, r#"{"id":1,"method":"process.console","params":{"key":"c"}}"#).await["result"]["next"].as_u64().unwrap();
+        let sent = call(&s, r#"{"id":1,"method":"process.input","params":{"key":"c","line":"hello"}}"#).await;
+        assert!(sent.get("error").is_none(), "{sent}");
+        // The echo is there already; the answer of `cat` arrives by long poll.
+        let answer = call(&s, &format!(r#"{{"id":1,"method":"process.console","params":{{"key":"c","since":{},"wait_ms":5000}}}}"#, next + 1)).await;
+        assert_eq!(answer["result"]["lines"][0]["text"], "hello");
+        assert_eq!(answer["result"]["lines"][0]["stream"], "stdout");
+
+        s.readonly = true;
+        assert_eq!(code(call(&s, r#"{"id":1,"method":"process.input","params":{"key":"c","line":"x"}}"#).await), Some(CODE_READONLY));
+        assert!(call(&s, r#"{"id":1,"method":"process.console","params":{"key":"c"}}"#).await.get("result").is_some());
+        s.manager.stop_all().await;
     }
 
     #[tokio::test]

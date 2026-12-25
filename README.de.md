@@ -118,7 +118,8 @@ worker    crashed  -    -       -        -     code 1
   `shutdown_timeout` (Default 10s) plus die Restlaufzeit gerade laufender
   Hooks (`failed_hook_timeout`). Deshalb `stop_grace_period` bzw.
   `docker stop -t` großzügiger setzen als `shutdown_timeout` oder
-  `shutdown_timeout` verkleinern.
+  `shutdown_timeout` verkleinern. Bei Prozessen mit `stop_command` kommt bis
+  zu `stop_timeout` hinzu.
 - **PID 1 / `--init`:** procd räumt seine eigenen Kindprozesse ab, aber keine
   fremden verwaisten Prozesse, die der Kernel an PID 1 weiterreicht (z.B.
   Enkel eines abgestürzten Prozesses). Mit `--init` (compose: `init: true`)
@@ -128,7 +129,7 @@ worker    crashed  -    -       -        -     code 1
   Container die API nutzen. `socket_perm` und die Gruppe der Socket-Datei
   müssen zum zugreifenden Benutzer passen.
 - **Read-only-Modus:** Mit `procd --readonly` kann die API Prozesse nur noch
-  anzeigen, aber weder starten noch stoppen. Sinnvoll, wenn der Socket nach
+  anzeigen und Konsolen lesen, aber weder starten noch stoppen noch Eingaben senden. Sinnvoll, wenn der Socket nach
   außen geteilt wird.
 
 ## CLI
@@ -150,6 +151,8 @@ procd stop worker other             # … oder stoppen
 procd start -a                      # alle nicht laufenden starten
 procd stop --all                    # alle laufenden stoppen (readonly-Prozesse ausgenommen)
 procd check -c process.toml         # Config prüfen und beenden, z.B. im Image-Build
+procd console worker -f             # Ausgabe verfolgen (braucht console = true)
+procd send worker reload            # eine Zeile an stdin (braucht console = true)
 ```
 
 ### Supervisor-Optionen
@@ -157,7 +160,7 @@ procd check -c process.toml         # Config prüfen und beenden, z.B. im Image-
 | Kurz | Lang | Env | Default | Beschreibung |
 |---|---|---|---|---|
 | `-c` | `--config <PFAD>` | `PROCD_CONFIG` | `process.toml` | Pfad zur Konfigurationsdatei |
-| `-r` | `--readonly` | | aus | Lehnt `process.start`/`process.stop` über den Socket ab, unabhängig von der Config. Anzeigen bleibt erlaubt. |
+| `-r` | `--readonly` | | aus | Lehnt `process.start`/`process.stop`/`process.input` über den Socket ab, unabhängig von der Config. Anzeigen bleibt erlaubt. |
 | `-h` | `--help` | | | Hilfe (`--help` ausführlich) |
 | `-V` | `--version` | | | Version |
 
@@ -219,6 +222,10 @@ Ein Block pro Prozess, beliebig viele.
 | `failed_hook` | string | erbt `core.failed_hook` | Eigener Hook für diesen Prozess; `""` schaltet ihn ab |
 | `schedule` | string | – | Zeitplan als Cron-Ausdruck (siehe [Zeitplan](#zeitplan)) |
 | `schedule_action` | string | `"start"` | Was zum Zeitpunkt passiert: `"start"` oder `"restart"`. Nur zusammen mit `schedule` erlaubt. |
+| `console` | bool | `false` | Letzte Ausgabezeilen im Speicher und stdin offen halten (siehe [Konsole](#konsole)). Ohne ist stdin `/dev/null`. |
+| `console_lines` | int | `1000` | Anzahl der gehaltenen Zeilen (1-100000). Nur mit `console`. |
+| `stop_command` | string | – | Zeile, die beim Stoppen an stdin geht, vor jedem Signal. Nur mit `console`. |
+| `stop_timeout` | Dauer | `30s` | Wartezeit nach `stop_command`, bevor SIGTERM folgt. Nur mit `stop_command`. |
 
 ### Umgebung
 
@@ -277,6 +284,42 @@ bricht der Start ab.
 [2026-08-17 12:00:13][worker] waiting for jobs
 [2026-08-17 12:03:47][core] worker crashed, restarting in 2s (attempt 1/5 within 1m0s)
 ```
+
+## Konsole
+
+Für Programme, die über ihr Terminal bedient werden, z.B. Gameserver.
+Standardmäßig aus, pro Prozess einschaltbar:
+
+```toml
+[[process]]
+key = "game"
+cmd = "exec ./start.sh"
+console = true
+stop_command = "stop"
+stop_timeout = "60s"
+```
+
+```bash
+procd console game            # letzte 200 Zeilen
+procd console game -n 50 -f   # letzte 50 Zeilen und alles Neue
+procd send game say hallo     # eine Zeile an stdin
+```
+
+- **Ausgabe:** Die letzten `console_lines` Zeilen von stdout und stderr bleiben
+  im Speicher, auch über Neustarts des Prozesses, aber nicht von procd. Die
+  Zeilen sind roh (inklusive ANSI-Farben) und werden bei 8 KiB abgeschnitten.
+  Ausgabe erscheint erst, wenn ihre Zeile vollständig ist; Prompts ohne
+  Zeilenumbruch sind also nicht zu sehen.
+- **Eingabe:** stdin ist eine Pipe, kein Terminal. Gesendete Zeilen stehen als
+  Stream `stdin` in der Konsole. Bei Prozessen mit `readonly` wird Eingabe
+  abgelehnt, weil ein Befehl sie stoppen könnte.
+- **`stop_command`:** Beim Stoppen schreibt procd die Zeile an stdin und wartet
+  bis zu `stop_timeout`; erst danach folgen SIGTERM und (nach
+  `shutdown_timeout`) SIGKILL. Das gilt für jeden Stop, auch für geplante
+  Neustarts und das Herunterfahren von procd. Wichtig ist es bei Programmen
+  hinter einem Start-Skript: SIGTERM geht an die ganze Prozessgruppe, die Shell
+  kann sich also sofort beenden, und der Prozess gilt als gestoppt, während das
+  eigentliche Programm noch speichert.
 
 ## Zeitplan
 
@@ -435,6 +478,27 @@ printf '{"id":1,"method":"process.list"}\n' | nc -U /run/procd.sock -w 1
 | `process.get` | `{"key": string}` | `{"process": ProcessInfo}` | nein |
 | `process.start` | `{"key": string}` | `{"process": ProcessInfo}` | ja |
 | `process.stop` | `{"key": string}` | `{"process": ProcessInfo}` | ja (und per-Prozess `readonly`) |
+| `process.console` | `{"key": string, "since"?: int, "limit"?: int, "wait_ms"?: int}` | `{"lines": [...], "next": int, "dropped": bool}` | nein |
+| `process.input` | `{"key": string, "line": string}` | `{}` | ja (und per-Prozess `readonly`) |
+
+### Konsole lesen
+
+Ohne `since` liefert `process.console` die neuesten `limit` Zeilen (Default 200,
+höchstens 1000). Für alles Weitere `next` aus der vorigen Antwort als `since`
+mitgeben. Mit `wait_ms` (höchstens 30000) wartet die Anfrage, bis es etwas
+Neues gibt (Long Polling).
+
+```json
+→ {"id": 1, "method": "process.console", "params": {"key": "game", "since": 1798193260510, "wait_ms": 20000}}
+← {"id": 1, "result": {"lines": [{"seq": 1798193260511, "time": "2026-12-25T10:07:40.123+01:00", "stream": "stdout", "text": "Server started"}], "next": 1798193260511, "dropped": false}}
+```
+
+`stream` ist `stdout`, `stderr` oder `stdin`. `dropped` heißt, dass Zeilen nach
+`since` nicht mehr verfügbar sind. Die Cursor sind einfach aufsteigende Zahlen
+ohne weitere Bedeutung und bleiben auch nach einem Neustart von procd nutzbar.
+
+`process.input` nimmt genau eine Zeile mit höchstens 4096 Bytes. Erfolg heißt,
+dass die Zeile eingereiht ist, nicht dass das Programm sie verarbeitet hat.
 
 ### `ProcessInfo`
 
@@ -448,6 +512,7 @@ printf '{"id":1,"method":"process.list"}\n' | nc -U /run/procd.sock -w 1
 | `exit_code`, `exit_signal` | gesetzt, sobald der Prozess mindestens einmal beendet wurde |
 | `schedule`, `schedule_action` | aus der Config, nur bei Prozessen mit Zeitplan |
 | `next_run` | nächster geplanter Termin (RFC 3339) |
+| `console` | `true`, wenn der Prozess eine Konsole hat |
 
 Felder ohne Wert werden weggelassen.
 
@@ -464,6 +529,8 @@ Felder ohne Wert werden weggelassen.
 | `-32002` | procd läuft mit `--readonly`, verändernde Methoden sind verboten |
 | `-32003` | Prozess hat `readonly = true` und kann nicht gestoppt werden |
 | `-32004` | bereits im Zielzustand (Start auf laufendem, Stop auf gestopptem Prozess) |
+| `-32005` | Prozess hat keine Konsole (`console = true` fehlt) |
+| `-32006` | Eingabe nicht möglich: Prozess läuft nicht oder liest stdin nicht |
 
 ## Build
 

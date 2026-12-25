@@ -63,6 +63,9 @@ pub struct ProcessInfo {
     pub stdout: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub logfile: String,
+    /// process.console and process.input are available.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub console: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rss_bytes: u64,
     #[serde(default, skip_serializing_if = "is_zero_f64")]

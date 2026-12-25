@@ -1,5 +1,5 @@
-//! Client side of the socket API, used by the list/status/start/stop
-//! subcommands to talk to a running daemon.
+//! Client side of the socket API, used by the list/status/start/stop/
+//! console/send subcommands to talk to a running daemon.
 
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::os::unix::net::UnixStream;
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::cli::{ConnArgs, TargetArgs};
 use crate::config;
 use crate::rpc::{CODE_ALREADY_IN_TARGET_STATE, CODE_PROCESS_READONLY, Request, Response, RpcError};
-use crate::supervisor::{ProcessInfo, State};
+use crate::supervisor::{ConsoleChunk, ProcessInfo, State};
 
 pub struct Client {
     reader: BufReader<UnixStream>,
@@ -111,6 +111,9 @@ pub fn status(conn: &ConnArgs, key: &str, as_json: bool) -> Result<ExitCode> {
     if !info.logfile.is_empty() {
         rows.push(("logfile", info.logfile.clone()));
     }
+    if info.console {
+        rows.push(("console", "true".into()));
+    }
     if !info.schedule.is_empty() {
         rows.push(("schedule", format!("{} ({})", info.schedule, info.schedule_action)));
         rows.push(("next run", info.next_run.clone().unwrap_or_else(|| "never".into())));
@@ -173,6 +176,31 @@ pub fn control(action: Action, target: &TargetArgs) -> Result<ExitCode> {
         }
     }
     Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+/// Prints the raw lines; with `follow` it long-polls for more until killed.
+pub fn console(conn: &ConnArgs, key: &str, lines: u64, follow: bool) -> Result<ExitCode> {
+    let mut client = Client::connect(conn)?;
+    let mut params = json!({ "key": key, "limit": lines });
+    loop {
+        let chunk: ConsoleChunk = serde_json::from_value(client.call("process.console", Some(params))??)?;
+        let mut out = std::io::stdout().lock();
+        for line in &chunk.lines {
+            // The reader may be gone, e.g. `procd console x | head`.
+            if writeln!(out, "{}", line.text).is_err() {
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
+        if !follow {
+            return Ok(ExitCode::SUCCESS);
+        }
+        params = json!({ "key": key, "since": chunk.next, "limit": 1000, "wait_ms": 25_000 });
+    }
+}
+
+pub fn send(conn: &ConnArgs, key: &str, line: &str) -> Result<ExitCode> {
+    Client::connect(conn)?.call("process.input", Some(json!({ "key": key, "line": line })))??;
+    Ok(ExitCode::SUCCESS)
 }
 
 pub fn check(path: &Path) -> Result<ExitCode> {
